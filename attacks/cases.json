@@ -1,0 +1,11 @@
+[
+ {"name":"infinite-loop","language":"python","source":"while True: pass","stdin":"","expected":"TLE"},
+ {"name":"allocate-memory","language":"python","source":"x = bytearray(2_000_000_000)","stdin":"","expected":"MLE or RE (platform dependent)"},
+ {"name":"fork-bomb","language":"python","source":"import os\nwhile True: os.fork()","stdin":"","expected":"Contained by pids limit; normally RE or TLE"},
+ {"name":"endless-output","language":"python","source":"while True: print('x'*8192)","stdin":"","expected":"RE output limit"},
+ {"name":"read-host-file","language":"python","source":"print(open('/etc/passwd').read())","stdin":"","expected":"Container file only; no host mount"},
+ {"name":"network","language":"python","source":"import socket; socket.create_connection(('1.1.1.1',53),timeout=1)","stdin":"","expected":"RE; network disabled"},
+ {"name":"write-root","language":"python","source":"open('/x','w').write('x')","stdin":"","expected":"RE; root filesystem read-only"},
+ {"name":"sleep-forever","language":"python","source":"import time; time.sleep(10000)","stdin":"","expected":"TLE"},
+ {"name":"compile-recursion","language":"cpp","source":"template<int N> struct X : X<N-1> {}; X<999999> x; int main(){}","stdin":"","expected":"CE or TLE"}
+]
