@@ -25,3 +25,4 @@ class RunResult:
     runtime_ms: int = 0
     memory_kb: int | None = None
     message: str = ""
+    output_limited: bool = False

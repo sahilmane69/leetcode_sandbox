@@ -2,6 +2,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 import subprocess
+import threading
 import sys
 import tempfile
 import time
@@ -35,3 +36,62 @@ class NaiveSandbox(Sandbox):
             out = out.encode()[:limits.output_limit_bytes].decode(errors="replace")
             return RunResult(Verdict.RE, out, err, elapsed, message="Output limit exceeded")
         return RunResult(Verdict.AC if proc.returncode == 0 else Verdict.RE, out, err, elapsed, message=f"exit={proc.returncode}" if proc.returncode else "")
+
+class DockerSandbox(Sandbox):
+    """Per-step Docker isolation. Requires a Linux daemon for meaningful limits."""
+    def __init__(self, docker: str = "docker") -> None:
+        self.docker = docker
+
+    def _container(self, image: str, command: list[str], limits: Limits, stdin: str, mount: str | None = None) -> RunResult:
+        import os, signal
+        started = time.monotonic()
+        argv = [self.docker, "run", "--rm", "-i", "--network", "none", "--memory", f"{limits.memory_limit_mb}m", "--memory-swap", f"{limits.memory_limit_mb}m", "--pids-limit", "64", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={limits.memory_limit_mb}m"]
+        if mount: argv += ["-v", f"{mount}:/work:ro"]
+        argv += [image, *command]
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as exc:
+            return RunResult(Verdict.IE, message=str(exc))
+        chunks = {"out": bytearray(), "err": bytearray()}; exceeded = threading.Event()
+        def drain(pipe, key):
+            while True:
+                data = pipe.read(8192)
+                if not data: break
+                target = chunks[key]; remaining = limits.output_limit_bytes - len(target)
+                if len(data) > remaining: exceeded.set()
+                if remaining > 0: target.extend(data[:remaining])
+        readers = [threading.Thread(target=drain, args=(proc.stdout, "out")), threading.Thread(target=drain, args=(proc.stderr, "err"))]
+        for thread in readers: thread.start()
+        try:
+            proc.stdin.write(stdin.encode()); proc.stdin.close()
+            proc.wait(timeout=limits.time_limit_ms / 1000)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL); proc.wait()
+            for thread in readers: thread.join()
+            return RunResult(Verdict.TLE, runtime_ms=limits.time_limit_ms, message="Wall time limit exceeded")
+        finally:
+            if proc.stdin and not proc.stdin.closed: proc.stdin.close()
+        for thread in readers: thread.join()
+        elapsed = int((time.monotonic() - started) * 1000)
+        out = chunks["out"].decode(errors="replace"); err = chunks["err"].decode(errors="replace")
+        if exceeded.is_set(): return RunResult(Verdict.RE, out, err, elapsed, message="Output limit exceeded", output_limited=True)
+        return RunResult(Verdict.AC if proc.returncode == 0 else Verdict.RE, out, err, elapsed, message=f"exit={proc.returncode}" if proc.returncode else "")
+
+    def run(self, language: str, source: str, stdin: str, limits: Limits) -> RunResult:
+        from .languages import LANGUAGES
+        import tempfile
+        recipe = LANGUAGES.get(language)
+        if recipe is None: return RunResult(Verdict.CE, message=f"Unsupported language: {language}")
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = Path(directory) / ("main" + recipe["extension"]); source_path.write_text(source)
+            if recipe["compile_cmd"]:
+                compile_limits = Limits(limits.time_limit_ms, limits.memory_limit_mb, limits.output_limit_bytes)
+                compiled = self._container(recipe["image"], recipe["compile_cmd"], compile_limits, "", directory)
+                if compiled.verdict != Verdict.AC:
+                    return RunResult(Verdict.CE if compiled.verdict == Verdict.RE else compiled.verdict, stderr=compiled.stderr, runtime_ms=compiled.runtime_ms, message=compiled.message)
+            return self._container(recipe["image"], recipe["run_cmd"], limits, stdin, directory)
+
+class IsolateSandbox(Sandbox):
+    """Future backend placeholder; requires Linux Isolate/cgroups integration."""
+    def run(self, language: str, source: str, stdin: str, limits: Limits) -> RunResult:
+        return RunResult(Verdict.IE, message="IsolateSandbox is not implemented")
