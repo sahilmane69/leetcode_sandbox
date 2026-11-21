@@ -1,9 +1,7 @@
-from logging.config import fileConfig
 from alembic import context
 from judge_core.db import Base, DATABASE_URL
 config = context.config
 config.set_main_option("sqlalchemy.url", DATABASE_URL)
-if config.config_file_name: fileConfig(config.config_file_name)
 target_metadata = Base.metadata
 def run_migrations_offline():
     context.configure(url=DATABASE_URL, target_metadata=target_metadata, literal_binds=True, compare_type=True)

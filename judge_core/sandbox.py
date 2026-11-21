@@ -49,9 +49,10 @@ class DockerSandbox(Sandbox):
         if mount: argv += ["-v", f"{mount}:/work:ro"]
         argv += [image, *command]
         try:
-            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
         except OSError as exc:
             return RunResult(Verdict.IE, message=str(exc))
+        # Reader threads keep both pipes moving; stdin is also fed concurrently so large requests cannot block the timer.
         chunks = {"out": bytearray(), "err": bytearray()}; exceeded = threading.Event()
         def drain(pipe, key):
             while True:
@@ -60,18 +61,24 @@ class DockerSandbox(Sandbox):
                 target = chunks[key]; remaining = limits.output_limit_bytes - len(target)
                 if len(data) > remaining: exceeded.set()
                 if remaining > 0: target.extend(data[:remaining])
-        readers = [threading.Thread(target=drain, args=(proc.stdout, "out")), threading.Thread(target=drain, args=(proc.stderr, "err"))]
+        def feed():
+            try:
+                proc.stdin.write(stdin.encode()); proc.stdin.close()
+            except (BrokenPipeError, OSError): pass
+        readers = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True), threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+        feeder = threading.Thread(target=feed, daemon=True)
         for thread in readers: thread.start()
+        feeder.start()
         try:
-            proc.stdin.write(stdin.encode()); proc.stdin.close()
             proc.wait(timeout=limits.time_limit_ms / 1000)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL); proc.wait()
-            for thread in readers: thread.join()
+            os.killpg(proc.pid, signal.SIGKILL)
+            try: proc.wait(timeout=2)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
             return RunResult(Verdict.TLE, runtime_ms=limits.time_limit_ms, message="Wall time limit exceeded")
         finally:
-            if proc.stdin and not proc.stdin.closed: proc.stdin.close()
-        for thread in readers: thread.join()
+            feeder.join(timeout=1)
+        for thread in readers: thread.join(timeout=2)
         elapsed = int((time.monotonic() - started) * 1000)
         out = chunks["out"].decode(errors="replace"); err = chunks["err"].decode(errors="replace")
         if exceeded.is_set(): return RunResult(Verdict.RE, out, err, elapsed, message="Output limit exceeded", output_limited=True)
