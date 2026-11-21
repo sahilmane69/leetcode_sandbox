@@ -18,26 +18,24 @@ class CaseResult:
     message: str = ""
 
 def normalize_output(text: str) -> str:
-    """Ignore whitespace at the end, including extra final newlines."""
     return text.rstrip()
 
 def judge(sandbox: Sandbox, language: str, source: str, cases: list[TestCase], limits: Limits) -> tuple[Verdict, list[CaseResult]]:
-    results: list[CaseResult] = []
+    results = []
     for index, case in enumerate(cases, 1):
         run: RunResult = sandbox.run(language, source, case.stdin, limits)
         verdict = run.verdict
-        if verdict == Verdict.AC and normalize_output(run.stdout) != normalize_output(case.expected):
-            verdict = Verdict.WA
+        if run.output_limited and verdict == Verdict.RE: verdict = Verdict.RE
+        elif verdict == Verdict.AC and normalize_output(run.stdout) != normalize_output(case.expected): verdict = Verdict.WA
         results.append(CaseResult(index, verdict, run.runtime_ms, run.memory_kb, run.message))
-        if verdict != Verdict.AC:
-            return verdict, results
+        if verdict != Verdict.AC: return verdict, results
     return Verdict.AC, results
 
 def load_problem(directory: Path) -> tuple[Limits, list[TestCase]]:
-    """Read numbered .in/.out pairs and a simple key: value config."""
-    values: dict[str, int] = {}
+    values = {}
     for line in (directory / "config.yaml").read_text().splitlines():
         key, value = line.split(":", 1); values[key.strip()] = int(value.strip())
     limits = Limits(time_limit_ms=values["time_limit_ms"], memory_limit_mb=values["memory_limit_mb"])
     cases = [TestCase(p.read_text(), p.with_suffix(".out").read_text()) for p in sorted((directory / "tests").glob("*.in"))]
+    if not cases: raise ValueError(f"No test cases in {directory}")
     return limits, cases
