@@ -42,11 +42,22 @@ class DockerSandbox(Sandbox):
     def __init__(self, docker: str = "docker") -> None:
         self.docker = docker
 
-    def _container(self, image: str, command: list[str], limits: Limits, stdin: str, mount: str | None = None) -> RunResult:
+    def _container(
+        self,
+        image: str,
+        command: list[str],
+        limits: Limits,
+        stdin: str,
+        mount: str | None = None,
+        *,
+        mount_read_only: bool = True,
+    ) -> RunResult:
         import os, signal
         started = time.monotonic()
         argv = [self.docker, "run", "--rm", "-i", "--network", "none", "--memory", f"{limits.memory_limit_mb}m", "--memory-swap", f"{limits.memory_limit_mb}m", "--pids-limit", "64", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534", "--tmpfs", f"/tmp:rw,noexec,nosuid,size={limits.memory_limit_mb}m"]
-        if mount: argv += ["-v", f"{mount}:/work:ro"]
+        if mount:
+            mode = "ro" if mount_read_only else "rw"
+            argv += ["-v", f"{mount}:/work:{mode}"]
         argv += [image, *command]
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, bufsize=0)
@@ -59,7 +70,12 @@ class DockerSandbox(Sandbox):
                 data = pipe.read(8192)
                 if not data: break
                 target = chunks[key]; remaining = limits.output_limit_bytes - len(target)
-                if len(data) > remaining: exceeded.set()
+                if len(data) > remaining:
+                    exceeded.set()
+                    # Do not let a program keep consuming CPU after its output
+                    # has already exceeded the judge's hard cap.
+                    try: os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
                 if remaining > 0: target.extend(data[:remaining])
         def feed():
             try:
@@ -82,20 +98,38 @@ class DockerSandbox(Sandbox):
         elapsed = int((time.monotonic() - started) * 1000)
         out = chunks["out"].decode(errors="replace"); err = chunks["err"].decode(errors="replace")
         if exceeded.is_set(): return RunResult(Verdict.RE, out, err, elapsed, message="Output limit exceeded", output_limited=True)
+        if proc.returncode == 125:
+            return RunResult(
+                Verdict.IE, out, err, elapsed,
+                message="Docker could not start the execution container. Check Docker Desktop and pull the runner image.",
+            )
         return RunResult(Verdict.AC if proc.returncode == 0 else Verdict.RE, out, err, elapsed, message=f"exit={proc.returncode}" if proc.returncode else "")
 
     def run(self, language: str, source: str, stdin: str, limits: Limits) -> RunResult:
         from .languages import LANGUAGES
+        import os
         import tempfile
         recipe = LANGUAGES.get(language)
         if recipe is None: return RunResult(Verdict.CE, message=f"Unsupported language: {language}")
         with tempfile.TemporaryDirectory() as directory:
-            source_path = Path(directory) / ("main" + recipe["extension"]); source_path.write_text(source)
+            # The execution user is the unprivileged uid 65534, not the host
+            # user that created this temporary directory. Make only this
+            # throwaway directory traversable; it is never mounted from the
+            # repository or the host home directory.
+            os.chmod(directory, 0o777 if recipe["compile_cmd"] else 0o755)
+            source_path = Path(directory) / ("main" + recipe["extension"])
+            source_path.write_text(source)
+            os.chmod(source_path, 0o644)
             if recipe["compile_cmd"]:
                 compile_limits = Limits(limits.time_limit_ms, limits.memory_limit_mb, limits.output_limit_bytes)
-                compiled = self._container(recipe["image"], recipe["compile_cmd"], compile_limits, "", directory)
+                compiled = self._container(
+                    recipe["image"], recipe["compile_cmd"], compile_limits, "", directory,
+                    mount_read_only=False,
+                )
                 if compiled.verdict != Verdict.AC:
                     return RunResult(Verdict.CE if compiled.verdict == Verdict.RE else compiled.verdict, stderr=compiled.stderr, runtime_ms=compiled.runtime_ms, message=compiled.message)
+                os.chmod(directory, 0o755)
+                os.chmod(Path(directory) / "main", 0o755)
             return self._container(recipe["image"], recipe["run_cmd"], limits, stdin, directory)
 
 class IsolateSandbox(Sandbox):
